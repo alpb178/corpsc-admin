@@ -24,7 +24,7 @@ export default async function RecordsPage({
 }: {
   searchParams: Promise<{ project?: string; range?: string; rango?: string }>;
 }) {
-  await requireRole('ADMIN', 'ANALYST');
+  const user = await requireRole('ADMIN', 'ANALYST');
   const params = await searchParams;
   const preset = presetFrom(params);
   const range = resolveRange(preset);
@@ -104,7 +104,12 @@ export default async function RecordsPage({
       <SiteNavigation pages={breakdowns.path} elements={breakdowns.element ?? []} deletion={deletion} />
 
       <div className="mt-3">
-        <RecentEventsTable events={live?.recent ?? []} showProject={false} deletion={deletion} />
+        <RecentEventsTable
+          events={live?.recent ?? []}
+          showProject={false}
+          deletion={deletion}
+          excludeLinks={user.role === 'ADMIN'}
+        />
       </div>
 
       <div className="mt-6">

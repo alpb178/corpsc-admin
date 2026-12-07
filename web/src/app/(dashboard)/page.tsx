@@ -127,7 +127,7 @@ export default async function DashboardPage({
           <ProjectCards overview={data} range={rangeParam} />
 
           <div className="mt-6">
-            <RealtimePanel initial={initialLive} deletion={deletion} />
+            <RealtimePanel initial={initialLive} deletion={deletion} excludeLinks={user.role === 'ADMIN'} />
           </div>
 
           <section className="card mt-3 p-4">
