@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { RecentEventsTable } from './RecentEventsTable';
+import { RecentEventsTable, exclusionHref } from './RecentEventsTable';
 import type { RecentEvent } from '@/lib/types';
 
 const NOW = Date.parse('2026-09-25T22:00:00.000Z');
@@ -54,3 +54,35 @@ describe('RecentEventsTable', () => {
     expect(screen.getByText('Últimos eventos')).toBeTruthy();
   });
 });
+
+describe('excluding visits like one of these', () => {
+  const raleigh: RecentEvent = {
+    ...events[0],
+    project: { slug: 'line-hot', name: 'Line Hot' },
+    path: '/privacy',
+    country: 'US',
+    city: 'Raleigh',
+  };
+
+  it('is not offered without the prop', () => {
+    render(<RecentEventsTable events={[raleigh]} showProject={false} />);
+    expect(screen.queryByRole('link', { name: 'Excluir visitas así' })).toBeNull();
+  });
+
+  it('links each page view, and only page views, to a rule with its traits', () => {
+    render(<RecentEventsTable events={[raleigh, events[1]]} showProject={false} excludeLinks />);
+
+    const links = screen.getAllByRole('link', { name: 'Excluir visitas así' });
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe(
+      '/settings/projects/line-hot/exclusions?city=Raleigh&country=US&device=desktop&path=%2Fprivacy',
+    );
+  });
+
+  it('leaves out the traits the visit did not carry', () => {
+    expect(exclusionHref({ ...raleigh, city: null, country: null, device: null, path: '/a b' })).toBe(
+      '/settings/projects/line-hot/exclusions?path=%2Fa+b',
+    );
+  });
+});
+

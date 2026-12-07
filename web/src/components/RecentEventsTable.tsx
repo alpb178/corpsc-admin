@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { DataTable, type Deletion } from './DataTable';
 import { formatAgo, formatClock, labelDimension, labelEventType } from '@/lib/format';
 import type { RecentEvent } from '@/lib/types';
@@ -12,11 +13,26 @@ interface Props {
   showProject: boolean;
   /** For whoever may delete one. The site comes from each event. */
   deletion?: Omit<Deletion, 'table' | 'slug'>;
+  /** For admins: a page view links to a rule prefilled with its traits. */
+  excludeLinks?: boolean;
   bare?: boolean;
 }
 
+/**
+ * The new-rule form, filled with what this visit carried: from "Raleigh ·
+ * Escritorio on /privacy every day" to a rule in one click.
+ */
+export function exclusionHref(event: RecentEvent): string {
+  const query = new URLSearchParams();
+  if (event.city) query.set('city', event.city);
+  if (event.country) query.set('country', event.country);
+  if (event.device) query.set('device', event.device);
+  query.set('path', event.path);
+  return `/settings/projects/${encodeURIComponent(event.project.slug)}/exclusions?${query.toString()}`;
+}
+
 /** The latest things people did on the sites, newest first. */
-export function RecentEventsTable({ events, now, showProject, deletion, bare = false }: Props) {
+export function RecentEventsTable({ events, now, showProject, deletion, excludeLinks = false, bare = false }: Props) {
   const rows = events.map((event) => ({
     id: event.id,
     slug: event.project.slug,
@@ -44,6 +60,15 @@ export function RecentEventsTable({ events, now, showProject, deletion, bare = f
           ]
             .filter(Boolean)
             .join(' · ')}
+          {excludeLinks && event.type === 'page_view' ? (
+            <Link
+              href={exclusionHref(event)}
+              className="ml-2 text-[11px] text-fg-faint underline decoration-dotted hover:text-fg"
+              title="Crear una regla para no contar las visitas como esta"
+            >
+              Excluir visitas así
+            </Link>
+          ) : null}
         </span>
       ),
     },

@@ -17,6 +17,8 @@ interface Props {
   project?: string;
   /** For whoever may delete an event. */
   deletion?: Omit<Deletion, 'table' | 'slug'>;
+  /** For admins: each page view offers a rule that would exclude visits like it. */
+  excludeLinks?: boolean;
 }
 
 /**
@@ -28,7 +30,7 @@ interface Props {
  * becomes visible again. A failed poll keeps the last good snapshot and says
  * so, rather than blanking the widget.
  */
-export function RealtimePanel({ initial, project, deletion }: Props) {
+export function RealtimePanel({ initial, project, deletion, excludeLinks = false }: Props) {
   const [snapshot, setSnapshot] = useState<RealtimeSnapshot | null>(initial);
   const [stale, setStale] = useState(initial === null);
   // Re-rendered with each poll, so "hace 12 s" moves on too.
@@ -121,7 +123,14 @@ export function RealtimePanel({ initial, project, deletion }: Props) {
           ) : null}
 
           <div className="p-4">
-            <RecentEventsTable events={snapshot.recent} now={now} showProject={!project} deletion={deletion} bare />
+            <RecentEventsTable
+            events={snapshot.recent}
+            now={now}
+            showProject={!project}
+            deletion={deletion}
+            excludeLinks={excludeLinks}
+            bare
+          />
           </div>
         </>
       )}

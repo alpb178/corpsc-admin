@@ -132,6 +132,24 @@ export interface ProjectDetail {
     event: DimensionSlice[];
   };
   comparison?: Comparison;
+  /** What the exclusion rules took out of the range. Null when nothing was. */
+  excluded: ExcludedTraffic | null;
+}
+
+/** Mirror of `excluded` in `api/src/metrics/metrics.service.ts`. */
+export interface ExcludedTraffic {
+  total: number;
+  /** Visits plus excluded ones: what arrived before the rules. */
+  visitsIncludingExcluded: number;
+  byRule: Array<{
+    ruleId: string;
+    /** Null for a rule deleted after those days could no longer be recomputed. */
+    name: string | null;
+    visits: number;
+    share: number;
+    /** More than a fifth of what arrived: worth a second look. */
+    warning: boolean;
+  }>;
 }
 
 export type Freshness = 'OK' | 'LATE' | 'STALE' | 'NEVER';
@@ -260,3 +278,74 @@ export interface ActionResult {
 }
 
 export type DeleteRowAction = (input: DeleteRowInput) => Promise<ActionResult>;
+
+/* ── Exclusion rules ── Mirror of `api/src/exclusion-rules`. */
+
+export type Device = 'mobile' | 'tablet' | 'desktop';
+
+/** What a visit is judged on. Blank means "any". */
+export interface ExclusionCriteria {
+  country?: string | null;
+  region?: string | null;
+  city?: string | null;
+  device?: Device | null;
+  browser?: string | null;
+  os?: string | null;
+  paths?: string[];
+  onlyPaths?: boolean;
+}
+
+export interface ExclusionRuleInput extends ExclusionCriteria {
+  name: string;
+  active?: boolean;
+}
+
+export interface ExclusionRule {
+  id: string;
+  name: string;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  device: Device | null;
+  browser: string | null;
+  os: string | null;
+  paths: string[];
+  onlyPaths: boolean;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: { name: string } | null;
+}
+
+export interface ExclusionRuleList {
+  /** A project that pushes its aggregates has no visits a rule could judge. */
+  receivesEvents: boolean;
+  rules: ExclusionRule[];
+}
+
+export interface ExclusionPreview {
+  from: string;
+  to: string;
+  visits: number;
+  days: number;
+  sample: Array<{
+    day: string;
+    hour: number;
+    country: string | null;
+    region: string | null;
+    city: string | null;
+    device: string | null;
+    browser: string | null;
+    os: string | null;
+    paths: string[];
+  }>;
+}
+
+/** The days a change of rule recomputed: those that still have raw events. */
+export interface RecalculatedWindow {
+  from: string;
+  to: string;
+}
+
+export type PreviewResult = { preview: ExclusionPreview; error?: undefined } | { preview?: undefined; error: string };
+

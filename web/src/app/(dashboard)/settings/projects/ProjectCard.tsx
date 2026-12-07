@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useActionState, useId, useState } from 'react';
 import { formatFullDate } from '@/lib/format';
 import { assignKey, createKey, revokeKey, updateProject, type ActionState, type KeyState } from '../actions';
@@ -228,6 +229,14 @@ export function ProjectCard({ project, credential, unassigned }: Props) {
             </p>
           ))}
         </div>
+
+        {/* ── Exclusion rules: their own page, they need room for the preview ── */}
+        <p className="text-[12px] text-fg-muted border-t border-line pt-3 md:col-span-2">
+          <Link href={`/settings/projects/${project.slug}/exclusions`} className="font-medium text-accent hover:underline">
+            Tráfico excluido →
+          </Link>{' '}
+          Visitas que este sitio no cuenta, como la comprobación diaria de una tienda desde un centro de datos.
+        </p>
       </div>
     </details>
   );

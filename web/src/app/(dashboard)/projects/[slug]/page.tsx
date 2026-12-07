@@ -19,6 +19,7 @@ import { AcquisitionTable } from '@/components/AcquisitionTable';
 import { ConversionsByChannel } from '@/components/ConversionsByChannel';
 import { PathTable } from '@/components/PathTable';
 import { RealtimePanel } from '@/components/RealtimePanel';
+import { ExcludedTraffic } from '@/components/ExcludedTraffic';
 import { hasAnyData, visitorsHint, visitsAndVisitors } from '@/lib/dashboard';
 import { formatMetric, labelLanguage, labelRegion, labelScreen } from '@/lib/format';
 import type { Freshness, ProjectDetail, RealtimeSnapshot } from '@/lib/types';
@@ -117,8 +118,16 @@ export default async function ProjectPage({
             <TrendChart data={trend.data} series={trend.series} />
           </section>
 
+          {/* What the exclusion rules left out: the receipt, never added to the visits above. */}
+          <ExcludedTraffic excluded={data.excluded ?? null} slug={project.slug} canManage={user.role === 'ADMIN'} />
+
           <div className="mt-3">
-            <RealtimePanel initial={initialLive} project={project.slug} deletion={deletion} />
+            <RealtimePanel
+              initial={initialLive}
+              project={project.slug}
+              deletion={deletion}
+              excludeLinks={user.role === 'ADMIN'}
+            />
           </div>
 
           <SiteNavigation pages={breakdowns.path} elements={breakdowns.element ?? []} deletion={deletion} />
