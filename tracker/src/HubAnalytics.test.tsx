@@ -131,4 +131,20 @@ describe('HubAnalytics', () => {
     render(<HubAnalytics />);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('sends neither page views nor clicks from an automated browser', async () => {
+    Object.defineProperty(navigator, 'webdriver', { value: true, configurable: true });
+    const listen = vi.spyOn(document, 'addEventListener');
+    document.body.innerHTML = '<main><button id="b">Ver política</button></main>';
+
+    render(<HubAnalytics locales={['es']} />);
+    document.getElementById('b')!.click();
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(listen.mock.calls.some(([type]) => type === 'click')).toBe(false);
+    listen.mockRestore();
+    Reflect.deleteProperty(navigator, 'webdriver');
+  });
 });
+

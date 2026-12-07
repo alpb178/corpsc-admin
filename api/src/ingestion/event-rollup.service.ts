@@ -1,12 +1,13 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { RunStatus, RunTrigger } from '@prisma/client';
+import { Prisma, RunStatus, RunTrigger } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { FactWriterService, type WriteResult } from './fact-writer.service';
 import { addDays, todayIn, toUtcDate, type IsoDate } from './common/dates';
 import { TOTAL, TOTAL_DIMENSION, type MetricRow } from './common/metric-row';
 import { collapseToTopN } from './common/top-n';
 import { channelOf, sourceOf } from './common/channel';
+import { matchingRule, type ExclusionRuleCriteria } from './exclusion/match';
 
 /**
  * The metrics the rollup produces, and which it therefore owns: when it
@@ -21,7 +22,11 @@ export const ROLLUP_METRIC_KEYS = [
   'custom_events',
   'conversions',
   'new_visitors',
+  'excluded_visits',
 ];
+
+/** Breakdown of `excluded_visits`: which rule took each visit out (its id). */
+export const EXCLUSION_RULE_DIMENSION = 'exclusion_rule';
 
 /**
  * The last few days are always re-rolled, not just yesterday.
@@ -52,7 +57,7 @@ export const LIVE_DAYS = 2;
 const LIVE_DELAY_MS = 10_000;
 
 /** Raw events are kept just long enough to recompute, not as an archive. */
-const RETENTION_DAYS = 90;
+export const RETENTION_DAYS = 90;
 
 /**
  * Visitor-days outlive the raw events: they're what answers "how many
@@ -172,6 +177,24 @@ export interface VisitStart {
   utm_campaign: string | null;
   landing: string | null;
   exit: string | null;
+  /** Every page it viewed that day: what an exclusion rule's pages are judged on. */
+  paths: string[];
+}
+
+/**
+ * What `aggregate` hands to `rollupWindow`: the rows, and the two lists the
+ * visitors step needs to stay consistent with them.
+ */
+interface Aggregate {
+  rows: MetricRow[];
+  /**
+   * Days that still have raw events, BEFORE exclusion. A day whose only visit
+   * was excluded still has to be rewritten —to zero— or its old rows, the
+   * excluded visit included, would stay forever.
+   */
+  days: IsoDate[];
+  /** Sessions an exclusion rule took out of the window. */
+  excludedSessions: string[];
 }
 
 interface DayHourCount {
@@ -278,6 +301,14 @@ export class EventRollupService implements OnModuleDestroy {
   private readonly pending = new Map<string, NodeJS.Timeout>();
   /** Projects being rolled up right now, and whether something arrived meanwhile. */
   private readonly running = new Map<string, { dirty: boolean }>();
+  /**
+   * The tail of each project's queue of windows. Two rollups of the same
+   * project must not overlap: the live one and a 90-day one after a rule
+   * changed would each delete and rewrite the other's days, and whichever
+   * finished second would win with data read before the first one wrote.
+   * In memory, like `scheduleLive`: one API instance.
+   */
+  private readonly locks = new Map<string, Promise<void>>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -379,19 +410,42 @@ export class EventRollupService implements OnModuleDestroy {
    * Rolls up a specific window. Used to redo history —a wrongly set timezone,
    * a bot discovered late— without waiting for the cron.
    */
-  async rollupWindow(
+  rollupWindow(
     project: RollupProject,
     from: IsoDate,
     to: IsoDate,
-    { live = false }: { live?: boolean } = {},
+    options: { live?: boolean } = {},
   ): Promise<WriteResult | null> {
-    const rows = await this.aggregate(project, from, to);
+    return this.withProjectLock(project.id, () => this.rollupWindowNow(project, from, to, options));
+  }
+
+  /** Runs `task` after every window already queued for the project, failed or not. */
+  private withProjectLock<T>(projectId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(projectId) ?? Promise.resolve();
+    const run = previous.then(task);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.locks.set(projectId, tail);
+    void tail.then(() => {
+      if (this.locks.get(projectId) === tail) this.locks.delete(projectId);
+    });
+    return run;
+  }
+
+  private async rollupWindowNow(
+    project: RollupProject,
+    from: IsoDate,
+    to: IsoDate,
+    { live = false }: { live?: boolean },
+  ): Promise<WriteResult | null> {
+    const { rows, days, excludedSessions } = await this.aggregate(project, from, to);
     if (rows.length === 0) return null;
 
     // Visitors go after the aggregate on purpose: only the days that still
     // have raw events are rewritten, and "new" depends on the days before.
-    const days = rows.filter((r) => r.metricKey === 'visits' && r.dimension === TOTAL_DIMENSION).map((r) => r.date);
-    await this.refreshVisitors(project, days);
+    await this.refreshVisitors(project, days, excludedSessions);
     rows.push(...(await this.newVisitorRows(project, days)));
 
     const startedAt = Date.now();
@@ -491,12 +545,30 @@ export class EventRollupService implements OnModuleDestroy {
    * one already bounds the range: it's the only one that can use the index.
    * The one-day margin on each side covers any timezone offset.
    */
-  private async aggregate(project: RollupProject, from: IsoDate, to: IsoDate): Promise<MetricRow[]> {
+  private async aggregate(project: RollupProject, from: IsoDate, to: IsoDate): Promise<Aggregate> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
     const guardTo = toUtcDate(addDays(to, 2));
 
     const goals = await this.goalsOf(project);
+    const hasGoals = goals.length > 0;
+
+    // Visits first, unfiltered: they decide which days still have raw events
+    // and which sessions an exclusion rule takes out. Nothing is deleted —the
+    // rule is applied here, every time— so it reaches back as far as the raw
+    // events do and switching it off brings the visits back.
+    // With goals, the starts reach one day further back: a conversion just
+    // after midnight takes its origin from the visit that landed the day before.
+    const startsFrom = hasGoals ? addDays(from, -1) : from;
+    const everyStart = await this.visitStarts(project, startsFrom, to);
+    const inWindow = everyStart.filter((start) => isoDay(start.day) >= from);
+    const days = [...new Set(inWindow.map((start) => isoDay(start.day)))].sort();
+
+    const exclusion = this.exclude(inWindow, await this.rulesOf(project));
+    const excluded = exclusion.sessions;
+    const excludedIds = [...excluded];
+    const allStarts = everyStart.filter((start) => !excluded.has(start.session_id));
+    const visitStarts = inWindow.filter((start) => !excluded.has(start.session_id));
 
     const totals = await this.prisma.$queryRaw<DayTotals[]>`
       SELECT (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date AS day,
@@ -511,6 +583,7 @@ export class EventRollupService implements OnModuleDestroy {
          AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
          AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date
              BETWEEN ${toUtcDate(from)}::date AND ${toUtcDate(to)}::date
+         AND NOT (session_id = ANY(${excludedIds}::varchar[]))
        GROUP BY 1`;
 
     const rows: MetricRow[] = [];
@@ -520,7 +593,23 @@ export class EventRollupService implements OnModuleDestroy {
     // with no goals doesn't have "0 conversions": the panel would draw a
     // flat line for something nobody measures.
     const sendsCustomEvents = totals.some((day) => day.custom_events > 0n);
-    const hasGoals = goals.length > 0;
+
+    // A day whose every visit was excluded still has events: it is written as
+    // zero, not skipped. Skipping it would leave its previous rows —the
+    // excluded visit included— in place for good.
+    const counted = new Set(totals.map((day) => isoDay(day.day)));
+    for (const date of days) {
+      if (counted.has(date)) continue;
+      totals.push({
+        day: new Date(`${date}T00:00:00Z`),
+        visits: 0n,
+        page_views: 0n,
+        site_clicks: 0n,
+        clicks: 0n,
+        custom_events: 0n,
+        conversions: 0n,
+      });
+    }
 
     for (const day of totals) {
       const date = isoDay(day.day);
@@ -534,19 +623,14 @@ export class EventRollupService implements OnModuleDestroy {
       if (hasGoals) rows.push(this.total(date, 'conversions', day.conversions));
     }
 
-    const byTarget = await this.breakdown(project, from, to, 'SITE_CLICK', 'target');
-    const byLinkType = await this.breakdown(project, from, to, 'SITE_CLICK', 'link_type');
-    const byPath = await this.breakdown(project, from, to, 'PAGE_VIEW', 'path');
-    const clicksByPath = await this.clickBreakdown(project, from, to, 'path');
-    const clicksByElement = await this.clickBreakdown(project, from, to, 'element');
-    // With goals, the starts reach one day further back: a conversion just
-    // after midnight takes its origin from the visit that landed the day before.
-    const startsFrom = hasGoals ? addDays(from, -1) : from;
-    const allStarts = await this.visitStarts(project, startsFrom, to);
-    const visitStarts = allStarts.filter((start) => isoDay(start.day) >= from);
-    const goalEvents = hasGoals ? await this.goalEventsBySession(project, from, to, goals) : [];
-    const pageViewsByHour = await this.pageViewsByHour(project, from, to);
-    const byEvent = sendsCustomEvents ? await this.eventBreakdown(project, from, to) : [];
+    const byTarget = await this.breakdown(project, from, to, 'SITE_CLICK', 'target', excludedIds);
+    const byLinkType = await this.breakdown(project, from, to, 'SITE_CLICK', 'link_type', excludedIds);
+    const byPath = await this.breakdown(project, from, to, 'PAGE_VIEW', 'path', excludedIds);
+    const clicksByPath = await this.clickBreakdown(project, from, to, 'path', excludedIds);
+    const clicksByElement = await this.clickBreakdown(project, from, to, 'element', excludedIds);
+    const goalEvents = hasGoals ? await this.goalEventsBySession(project, from, to, goals, excludedIds) : [];
+    const pageViewsByHour = await this.pageViewsByHour(project, from, to, excludedIds);
+    const byEvent = sendsCustomEvents ? await this.eventBreakdown(project, from, to, excludedIds) : [];
 
     rows.push(
       // Which group site the click goes to: the portfolio's reason for being.
@@ -607,9 +691,60 @@ export class EventRollupService implements OnModuleDestroy {
         : []),
       // And by where the visit that converted came from.
       ...(hasGoals ? conversionRows(goalEvents, allStarts) : []),
+      // The receipt of what the rules took out, by day and rule.
+      ...exclusion.rows,
     );
 
-    return rows;
+    return { rows, days, excludedSessions: excludedIds };
+  }
+
+  /** The project's active exclusion rules, as the matcher reads them. */
+  private rulesOf(project: RollupProject): Promise<ExclusionRuleCriteria[]> {
+    return this.prisma.exclusionRule.findMany({
+      where: { projectId: project.id, active: true },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        country: true,
+        region: true,
+        city: true,
+        device: true,
+        browser: true,
+        os: true,
+        paths: true,
+        onlyPaths: true,
+      },
+    });
+  }
+
+  /**
+   * Which visits the rules take out, and the `excluded_visits` rows that say
+   * so: a total per day and one per rule. A session excluded on one day is
+   * left out of every day of the window —a session id is one visit, so the
+   * only other day it can be on is the one across midnight—.
+   */
+  private exclude(
+    starts: VisitStart[],
+    rules: ExclusionRuleCriteria[],
+  ): { sessions: Set<string>; rows: MetricRow[] } {
+    const sessions = new Set<string>();
+    const counts = new Map<string, MetricRow>();
+    const add = (date: IsoDate, dimension: string, dimValue: string) => {
+      const key = `${date}\u0000${dimension}\u0000${dimValue}`;
+      const row = counts.get(key);
+      if (row) row.value += 1;
+      else counts.set(key, { date, metricKey: 'excluded_visits', dimension, dimValue, value: 1 });
+    };
+
+    for (const start of starts) {
+      const rule = matchingRule(start, rules);
+      if (!rule) continue;
+      sessions.add(start.session_id);
+      const date = isoDay(start.day);
+      add(date, TOTAL_DIMENSION, TOTAL);
+      add(date, EXCLUSION_RULE_DIMENSION, rule.id);
+    }
+    return { sessions, rows: [...counts.values()] };
   }
 
   /** Names of the project's active conversion goals. */
@@ -627,6 +762,7 @@ export class EventRollupService implements OnModuleDestroy {
     from: IsoDate,
     to: IsoDate,
     goals: string[],
+    excluded: string[],
   ): Promise<GoalEventCount[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
@@ -643,10 +779,16 @@ export class EventRollupService implements OnModuleDestroy {
          AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
          AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date
              BETWEEN ${toUtcDate(from)}::date AND ${toUtcDate(to)}::date
+         AND NOT (session_id = ANY(${excluded}::varchar[]))
        GROUP BY 1, 2`;
   }
 
-  private eventBreakdown(project: RollupProject, from: IsoDate, to: IsoDate): Promise<DayDimCount[]> {
+  private eventBreakdown(
+    project: RollupProject,
+    from: IsoDate,
+    to: IsoDate,
+    excluded: string[],
+  ): Promise<DayDimCount[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
     const guardTo = toUtcDate(addDays(to, 2));
@@ -662,6 +804,7 @@ export class EventRollupService implements OnModuleDestroy {
          AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
          AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date
              BETWEEN ${toUtcDate(from)}::date AND ${toUtcDate(to)}::date
+         AND NOT (session_id = ANY(${excluded}::varchar[]))
        GROUP BY 1, 2`;
   }
 
@@ -673,7 +816,7 @@ export class EventRollupService implements OnModuleDestroy {
    * visitors, which is the whole point of the table outliving `site_event`.
    * Delete and insert go in one transaction so a read never sees the day empty.
    */
-  private async refreshVisitors(project: RollupProject, days: IsoDate[]): Promise<void> {
+  private async refreshVisitors(project: RollupProject, days: IsoDate[], excluded: string[]): Promise<void> {
     if (days.length === 0) return;
     const tz = project.timezone;
     const dates = days.map(toUtcDate);
@@ -696,6 +839,8 @@ export class EventRollupService implements OnModuleDestroy {
              WHERE project_id = ${project.id}
                AND visitor_id IS NOT NULL
                AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
+               -- An excluded visit isn't a visitor: not new, not unique.
+               AND NOT (session_id = ANY(${excluded}::varchar[]))
           ) AS local
          WHERE day = ANY(${dates}::date[])
         ON CONFLICT DO NOTHING`,
@@ -737,6 +882,7 @@ export class EventRollupService implements OnModuleDestroy {
     to: IsoDate,
     type: 'PAGE_VIEW' | 'SITE_CLICK',
     column: 'target' | 'link_type' | 'path',
+    excluded: string[],
   ): Promise<DayDimCount[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
@@ -758,6 +904,7 @@ export class EventRollupService implements OnModuleDestroy {
           AND ${dimension} IS NOT NULL
           AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE $1)::date
               BETWEEN $6::date AND $7::date
+          AND NOT (session_id = ANY($8::varchar[]))
         GROUP BY 1, 2`,
       tz,
       project.id,
@@ -766,6 +913,7 @@ export class EventRollupService implements OnModuleDestroy {
       guardTo,
       toUtcDate(from),
       toUtcDate(to),
+      excluded,
     );
   }
 
@@ -782,6 +930,7 @@ export class EventRollupService implements OnModuleDestroy {
     from: IsoDate,
     to: IsoDate,
     by: 'path' | 'element',
+    excluded: string[],
   ): Promise<DayDimCount[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
@@ -798,6 +947,7 @@ export class EventRollupService implements OnModuleDestroy {
          AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
          AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date
              BETWEEN ${toUtcDate(from)}::date AND ${toUtcDate(to)}::date
+         AND NOT (session_id = ANY(${excluded}::varchar[]))
        GROUP BY 1, 2, 3, 4`;
 
     // Grouped here and not in SQL so that `elementKey`'s truncation is the
@@ -825,11 +975,21 @@ export class EventRollupService implements OnModuleDestroy {
    * page view that day (only a late click) has no landing or exit, and goes
    * to `__unknown__` in those.
    */
-  /** Public for the records module: deleting a landing or an acquisition row means finding its sessions. */
-  visitStarts(project: RollupProject, from: IsoDate, to: IsoDate): Promise<VisitStart[]> {
+  /**
+   * Public for the records module —deleting a landing or an acquisition row
+   * means finding its sessions—, for the exclusion-rule preview and for the
+   * live view, which passes `sessions` to judge only the visits it shows.
+   */
+  visitStarts(
+    project: RollupProject,
+    from: IsoDate,
+    to: IsoDate,
+    sessions?: string[],
+  ): Promise<VisitStart[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
     const guardTo = toUtcDate(addDays(to, 2));
+    const onlySessions = sessions ? Prisma.sql`AND session_id = ANY(${sessions}::varchar[])` : Prisma.empty;
 
     return this.prisma.$queryRaw<VisitStart[]>`
       WITH local AS (
@@ -841,6 +1001,7 @@ export class EventRollupService implements OnModuleDestroy {
           FROM site_event
          WHERE project_id = ${project.id}
            AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
+           ${onlySessions}
       ),
       in_window AS (
         SELECT * FROM local
@@ -862,16 +1023,28 @@ export class EventRollupService implements OnModuleDestroy {
           FROM in_window
          WHERE type = 'PAGE_VIEW'
          ORDER BY day, session_id, occurred_at DESC
+      ),
+      viewed AS (
+        SELECT day, session_id, array_agg(DISTINCT path) AS paths
+          FROM in_window
+         WHERE type = 'PAGE_VIEW'
+         GROUP BY day, session_id
       )
       SELECT s.day, s.session_id, s.hour, s.country, s.region, s.city, s.device, s.browser, s.os,
              s.language, s.screen, s.referrer, s.utm_source, s.utm_medium, s.utm_campaign,
-             l.landing, e.exit
+             l.landing, e.exit, coalesce(v.paths, '{}'::varchar[]) AS paths
         FROM starts s
         LEFT JOIN landings l USING (day, session_id)
-        LEFT JOIN exits e USING (day, session_id)`;
+        LEFT JOIN exits e USING (day, session_id)
+        LEFT JOIN viewed v USING (day, session_id)`;
   }
 
-  private pageViewsByHour(project: RollupProject, from: IsoDate, to: IsoDate): Promise<DayHourCount[]> {
+  private pageViewsByHour(
+    project: RollupProject,
+    from: IsoDate,
+    to: IsoDate,
+    excluded: string[],
+  ): Promise<DayHourCount[]> {
     const tz = project.timezone;
     const guardFrom = toUtcDate(addDays(from, -1));
     const guardTo = toUtcDate(addDays(to, 2));
@@ -886,6 +1059,7 @@ export class EventRollupService implements OnModuleDestroy {
          AND occurred_at >= ${guardFrom} AND occurred_at < ${guardTo}
          AND (occurred_at AT TIME ZONE 'UTC' AT TIME ZONE ${tz})::date
              BETWEEN ${toUtcDate(from)}::date AND ${toUtcDate(to)}::date
+         AND NOT (session_id = ANY(${excluded}::varchar[]))
        GROUP BY 1, 2`;
   }
 

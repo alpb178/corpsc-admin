@@ -11,6 +11,7 @@ import { CredentialsModule } from './credentials/credentials.module';
 import { IngestionModule } from './ingestion/ingestion.module';
 import { MetricsModule } from './metrics/metrics.module';
 import { RecordsModule } from './records/records.module';
+import { ExclusionRulesModule } from './exclusion-rules/exclusion-rules.module';
 import { HealthModule } from './health/health.module';
 
 @Module({
@@ -28,6 +29,7 @@ import { HealthModule } from './health/health.module';
     IngestionModule,
     MetricsModule,
     RecordsModule,
+    ExclusionRulesModule,
     HealthModule,
   ],
 })

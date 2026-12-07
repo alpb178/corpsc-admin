@@ -1,6 +1,6 @@
 import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { MetricsService } from './metrics.service';
+import { INTERNAL_METRIC_KEYS, MetricsService } from './metrics.service';
 import { RangeDto, CompareDto, RealtimeQueryDto, VisitorsQueryDto } from './dto/range.dto';
 import { RealtimeService } from './realtime.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -45,7 +45,8 @@ export class MetricsController {
   @ApiOperation({ summary: 'Metric catalog, with units and which ones are derived' })
   definitions() {
     return this.prisma.metricDefinition.findMany({
-      where: { active: true },
+      // Internal receipts aren't metrics a chart can pick.
+      where: { active: true, key: { notIn: INTERNAL_METRIC_KEYS } },
       orderBy: { sortOrder: 'asc' },
     });
   }

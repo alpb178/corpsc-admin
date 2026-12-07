@@ -122,6 +122,7 @@ beforeEach(async () => {
   await prisma.ingestionRun.deleteMany({ where: { projectId: project.id } });
   await prisma.visitorDaily.deleteMany({ where: { projectId: project.id } });
   await prisma.conversionGoal.deleteMany({ where: { projectId: project.id } });
+  await prisma.exclusionRule.deleteMany({ where: { projectId: project.id } });
 });
 
 afterAll(async () => {
@@ -679,6 +680,7 @@ describe('conversions by where the visit came from', () => {
       utm_campaign: null,
       landing: '/es',
       exit: '/es',
+      paths: ['/es'],
     };
 
     const rows = conversionRows(
@@ -853,3 +855,232 @@ describe('nightly rollup', () => {
     expect(await valueOf('visits')).toBe(1);
   });
 });
+
+describe('exclusion rules', () => {
+  /** The daily check of the privacy page from a data center in Raleigh. */
+  const RALEIGH = { country: 'US', region: 'NC', city: 'Raleigh', device: 'desktop', browser: 'Chrome', os: 'Linux' };
+
+  function privacyRule(extra: Record<string, unknown> = {}) {
+    return prisma.exclusionRule.create({
+      data: {
+        projectId: project.id,
+        name: 'Daily privacy check',
+        city: 'Raleigh',
+        device: 'desktop',
+        paths: ['/privacy'],
+        onlyPaths: true,
+        ...extra,
+      },
+    });
+  }
+
+  async function on(date: string, metricKey: string, dimension = 'total', dimValue = '__total__') {
+    const row = (await stored()).find(
+      (r) =>
+        r.date.toISOString().startsWith(date) &&
+        r.metricKey === metricKey &&
+        r.dimension === dimension &&
+        r.dimValue === dimValue,
+    );
+    return row ? Number(row.value) : null;
+  }
+
+  /** Every visit breakdown must still add up to the day's total. */
+  async function breakdownsAddUp(date: string) {
+    const rows = (await stored()).filter((r) => r.date.toISOString().startsWith(date) && r.metricKey === 'visits');
+    const total = Number(rows.find((r) => r.dimension === 'total')?.value ?? 0);
+    for (const dimension of ['country', 'city', 'device', 'landing', 'exit', 'acquisition', 'hour']) {
+      const sum = rows.filter((r) => r.dimension === dimension).reduce((acc, r) => acc + Number(r.value), 0);
+      expect([dimension, sum]).toEqual([dimension, total]);
+    }
+  }
+
+  async function seedDay() {
+    await seedEvents([
+      // The check: one page, the privacy policy, and nothing else.
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bot-aaa', at: '2026-03-01T10:00:00Z', path: '/privacy', visitorId: 'visitor-bot-1', ...RALEIGH },
+      { type: SiteEventType.CLICK, sessionId: 'session-bot-aaa', at: '2026-03-01T10:00:05Z', path: '/privacy', section: 'main', label: 'Contacto', ...RALEIGH },
+      // A person in Raleigh who reads the policy and keeps going.
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-reader-b', at: '2026-03-01T15:00:00Z', path: '/privacy', visitorId: 'visitor-reader', ...RALEIGH },
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-reader-b', at: '2026-03-01T15:02:00Z', path: '/', ...RALEIGH },
+      // Someone in Bolivia.
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bolivia-c', at: '2026-03-01T16:00:00Z', path: '/', country: 'BO', city: 'Santa Cruz', device: 'mobile', visitorId: 'visitor-bo' },
+    ]);
+  }
+
+  it('takes the matching visit out of every metric and breakdown, and nothing else', async () => {
+    await seedDay();
+    await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'visits')).toBe(2);
+    expect(await on('2026-03-01', 'page_views')).toBe(3);
+    expect(await on('2026-03-01', 'clicks')).toBe(0);
+    expect(await on('2026-03-01', 'page_views', 'path', '/privacy')).toBe(1);
+    expect(await on('2026-03-01', 'visits', 'city', 'Raleigh, US')).toBe(1);
+    expect(await on('2026-03-01', 'visits', 'device', 'desktop')).toBe(1);
+    expect(await on('2026-03-01', 'visits', 'landing', '/privacy')).toBe(1);
+    expect(await on('2026-03-01', 'clicks', 'path', '/privacy')).toBeNull();
+    await breakdownsAddUp('2026-03-01');
+  });
+
+  it('counts the person who read the policy and moved on', async () => {
+    await seedDay();
+    await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'visits', 'exit', '/')).toBe(2);
+  });
+
+  it('writes the receipt: excluded visits by day and by rule', async () => {
+    await seedDay();
+    const rule = await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'excluded_visits')).toBe(1);
+    expect(await on('2026-03-01', 'excluded_visits', 'exclusion_rule', rule.id)).toBe(1);
+  });
+
+  it('writes no receipt when nothing was excluded', async () => {
+    await seedDay();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'visits')).toBe(3);
+    expect(await on('2026-03-01', 'excluded_visits')).toBeNull();
+  });
+
+  it('rewrites to zero a day whose only visit was excluded, instead of keeping its old rows', async () => {
+    await seedEvents([
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bot-aaa', at: '2026-03-02T10:00:00Z', path: '/privacy', ...RALEIGH },
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bolivia-c', at: '2026-03-01T16:00:00Z', path: '/', country: 'BO' },
+    ]);
+    await service.rollupWindow(project, FROM, TO);
+    expect(await on('2026-03-02', 'visits')).toBe(1);
+
+    await privacyRule();
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-02', 'visits')).toBe(0);
+    expect(await on('2026-03-02', 'page_views')).toBe(0);
+    expect(await on('2026-03-02', 'visits', 'city', 'Raleigh, US')).toBeNull();
+    expect(await on('2026-03-02', 'excluded_visits')).toBe(1);
+    expect(await on('2026-03-01', 'visits')).toBe(1);
+  });
+
+  it('keeps an excluded visit out of the visitors, so it is neither new nor unique', async () => {
+    await seedDay();
+    await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    const visitors = await prisma.visitorDaily.findMany({ where: { projectId: project.id }, select: { visitorId: true } });
+    expect(visitors.map((v) => v.visitorId).sort()).toEqual(['visitor-bo', 'visitor-reader']);
+    expect(await on('2026-03-01', 'new_visitors')).toBe(2);
+  });
+
+  it('keeps its custom events and conversions out too', async () => {
+    await prisma.conversionGoal.create({ data: { projectId: project.id, eventName: 'contact_submit', label: 'Contacto' } });
+    await seedDay();
+    await seedEvents([
+      { type: SiteEventType.CUSTOM, sessionId: 'session-bot-aaa', at: '2026-03-01T10:00:10Z', path: '/privacy', name: 'contact_submit', ...RALEIGH },
+      { type: SiteEventType.CUSTOM, sessionId: 'session-bolivia-c', at: '2026-03-01T16:01:00Z', path: '/', name: 'contact_submit', country: 'BO' },
+    ]);
+    await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'custom_events')).toBe(1);
+    expect(await on('2026-03-01', 'conversions')).toBe(1);
+    expect(await on('2026-03-01', 'custom_events', 'event', 'contact_submit')).toBe(1);
+    expect(await on('2026-03-01', 'conversions', 'channel', 'Direct')).toBe(1);
+  });
+
+  it('brings the visits back when the rule is switched off', async () => {
+    await seedDay();
+    const rule = await privacyRule();
+    await service.rollupWindow(project, FROM, TO);
+    expect(await on('2026-03-01', 'visits')).toBe(2);
+
+    await prisma.exclusionRule.update({ where: { id: rule.id }, data: { active: false } });
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'visits')).toBe(3);
+    expect(await on('2026-03-01', 'excluded_visits')).toBeNull();
+    await breakdownsAddUp('2026-03-01');
+  });
+
+  it('leaves out every day of a session it excludes, across midnight', async () => {
+    await seedEvents([
+      // 23:59 and 00:01 in La Paz: one visit, two days.
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bot-aaa', at: '2026-03-02T03:59:00Z', path: '/privacy', ...RALEIGH },
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bot-aaa', at: '2026-03-02T04:01:00Z', path: '/', ...RALEIGH },
+      { type: SiteEventType.PAGE_VIEW, sessionId: 'session-bolivia-c', at: '2026-03-02T16:00:00Z', path: '/', country: 'BO' },
+    ]);
+    // On the 1st it only saw the policy; on the 2nd it saw the home page.
+    await privacyRule();
+
+    await service.rollupWindow(project, FROM, TO);
+
+    expect(await on('2026-03-01', 'visits')).toBe(0);
+    expect(await on('2026-03-02', 'visits')).toBe(1);
+    expect(await on('2026-03-01', 'excluded_visits')).toBe(1);
+  });
+
+  it('judges a rule on the visit as it started, and on any of its pages without onlyPaths', async () => {
+    await seedDay();
+    await privacyRule({ onlyPaths: false, device: null });
+
+    await service.rollupWindow(project, FROM, TO);
+
+    // Both Raleigh visits viewed the policy.
+    expect(await on('2026-03-01', 'visits')).toBe(1);
+    expect(await on('2026-03-01', 'excluded_visits')).toBe(2);
+  });
+});
+
+describe('concurrent rollups of one project', () => {
+  it('run one after the other, the last one launched writing last', async () => {
+    await seedEvents([{ type: SiteEventType.PAGE_VIEW, sessionId: 'session-one-aaa', at: '2026-03-01T15:00:00Z' }]);
+
+    const order: string[] = [];
+    const write = FactWriterService.prototype.write;
+    const spy = vi.spyOn(FactWriterService.prototype, 'write').mockImplementation(async function (
+      this: FactWriterService,
+      ...args: Parameters<FactWriterService['write']>
+    ) {
+      order.push(`start ${args[0].from}`);
+      // Long enough for the other one to overlap if nothing held it back.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const result = await write.apply(this, args);
+      order.push(`end ${args[0].from}`);
+      return result;
+    });
+
+    await Promise.all([
+      service.rollupWindow(project, '2026-02-28', TO),
+      service.rollupWindow(project, FROM, TO),
+    ]);
+    spy.mockRestore();
+
+    expect(order).toEqual(['start 2026-02-28', 'end 2026-02-28', `start ${FROM}`, `end ${FROM}`]);
+  });
+
+  it('keeps going after a window fails', async () => {
+    await seedEvents([{ type: SiteEventType.PAGE_VIEW, sessionId: 'session-one-aaa', at: '2026-03-01T15:00:00Z' }]);
+    const spy = vi.spyOn(FactWriterService.prototype, 'write').mockRejectedValueOnce(new Error('boom'));
+
+    const results = await Promise.allSettled([
+      service.rollupWindow(project, FROM, TO),
+      service.rollupWindow(project, FROM, TO),
+    ]);
+    spy.mockRestore();
+
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'fulfilled']);
+    expect(await valueOf('visits')).toBe(1);
+  });
+});
+

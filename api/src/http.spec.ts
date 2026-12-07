@@ -248,6 +248,38 @@ describe('projects and goals', () => {
   });
 });
 
+describe('exclusion rules', () => {
+  const path = `/projects/${SLUG}/exclusion-rules`;
+  const rule = { name: 'Verificación diaria', city: 'Raleigh', device: 'desktop', paths: ['/privacy'], onlyPaths: true };
+
+  it('are for admins only, reading included', async () => {
+    expect((await call('GET', path)).status).toBe(401);
+    expect((await call('GET', path, { token: viewerToken })).status).toBe(403);
+    expect((await call('POST', `${path}/preview`, { token: viewerToken, body: { city: 'Raleigh' } })).status).toBe(403);
+    expect((await call('POST', path, { token: viewerToken, body: rule })).status).toBe(403);
+    expect((await call('GET', path, { token: adminToken })).body).toEqual({ receivesEvents: false, rules: [] });
+  });
+
+  it('answer 400 in Spanish to a malformed rule, before any service is touched', async () => {
+    const bad = await call('POST', path, { token: adminToken, body: { ...rule, device: 'tv', extra: 1 } });
+    expect(bad.status).toBe(400);
+    expect(bad.body.message).toEqual(
+      expect.arrayContaining(['El dispositivo es mobile, tablet o desktop', 'property extra should not exist']),
+    );
+    expect((await call('PATCH', `${path}/not-a-uuid`, { token: adminToken, body: { active: false } })).status).toBe(400);
+  });
+
+  it('answer 409 on every route while the site has sent no events', async () => {
+    const someRule = `${path}/00000000-0000-4000-8000-000000000000`;
+    const refused = await call('POST', path, { token: adminToken, body: rule });
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toMatch(/solo se aplican a los sitios que envían eventos/);
+    expect((await call('POST', `${path}/preview`, { token: adminToken, body: { city: 'Raleigh' } })).status).toBe(409);
+    expect((await call('PATCH', someRule, { token: adminToken, body: { active: false } })).status).toBe(409);
+    expect((await call('DELETE', someRule, { token: adminToken })).status).toBe(409);
+  });
+});
+
 describe('credentials and ingestion', () => {
   let secret: string;
 
@@ -365,6 +397,17 @@ describe('metrics', () => {
     expect((await call('GET', `/metrics/compare?${range}&slugs=${SLUG}&metric=conversion_rate`, { token })).status).toBe(400);
     expect((await call('GET', `/metrics/compare?${range}&slugs=${PREFIX}-nope`, { token })).status).toBe(404);
     expect((await call('GET', `/metrics/realtime?minutes=0`, { token })).status).toBe(400);
+  });
+
+  it('leaves the receipt of excluded visits out of the metric catalog', async () => {
+    await prisma.metricDefinition.upsert({
+      where: { key: 'excluded_visits' },
+      update: {},
+      create: { key: 'excluded_visits', label: 'Visitas excluidas', unit: MetricUnit.COUNT },
+    });
+    const { body } = await call('GET', '/metrics/definitions', { token: viewerToken });
+    expect(body.map((d: Json) => d.key)).toContain('visits');
+    expect(body.map((d: Json) => d.key)).not.toContain('excluded_visits');
   });
 
   it('uses visits as the default comparison metric', async () => {

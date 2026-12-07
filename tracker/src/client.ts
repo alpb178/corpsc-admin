@@ -6,6 +6,7 @@ import {
   type BrowserEvent,
   type Props,
 } from './contract';
+import { isAutomatedBrowser } from './automation';
 import { normalizePath, type PathOptions } from './path';
 
 /**
@@ -68,6 +69,9 @@ export class Tracker {
    * goes at once, because its response is what sets the visit's cookie.
    */
   enqueue(draft: Draft, { immediate = false }: { immediate?: boolean } = {}): void {
+    // A browser driven by a program isn't a visitor, however it dresses its
+    // user agent. Every event goes through here, so this is the one gate.
+    if (isAutomatedBrowser()) return;
     this.queue.push({ ...draft, eventId: newEventId(), at: new Date().toISOString() });
 
     if (immediate || this.queue.length >= this.options.maxBatch) {
@@ -79,9 +83,11 @@ export class Tracker {
 
   /**
    * A custom event: a form sent, an order through WhatsApp. Returns false,
-   * without sending anything, if the name or the properties would be rejected.
+   * without sending anything, if the name or the properties would be rejected
+   * or the browser is automated.
    */
   track(name: string, props?: Props): boolean {
+    if (isAutomatedBrowser()) return false;
     if (!EVENT_NAME.test(name)) return false;
     if (props !== undefined && !isValidProps(props)) return false;
     this.enqueue({ type: 'custom', path: this.path(), name, ...(props ? { props } : {}) });

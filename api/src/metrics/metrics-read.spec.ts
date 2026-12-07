@@ -6,6 +6,8 @@ import { MetricsService } from './metrics.service';
 import { VisitorsService } from './visitors.service';
 import { RealtimeService, RECENT_EVENTS } from './realtime.service';
 import { FreshnessService } from '../ingestion/freshness.service';
+import { EventRollupService } from '../ingestion/event-rollup.service';
+import { FactWriterService } from '../ingestion/fact-writer.service';
 import { addDays, toUtcDate } from '../ingestion/common/dates';
 import type { PrismaService } from '../prisma/prisma.service';
 
@@ -23,7 +25,7 @@ const prisma = new PrismaClient({
 const db = prisma as unknown as PrismaService;
 const visitors = new VisitorsService(db);
 const metrics = new MetricsService(db, new FreshnessService(db), visitors);
-const realtime = new RealtimeService(db);
+const realtime = new RealtimeService(db, new EventRollupService(db, new FactWriterService(db)));
 
 /**
  * The service returns loosely typed views (`Record<string, unknown>`); the
@@ -72,6 +74,7 @@ beforeEach(async () => {
     await prisma.metricDaily.deleteMany({ where: { projectId: p.id } });
     await prisma.visitorDaily.deleteMany({ where: { projectId: p.id } });
     await prisma.siteEvent.deleteMany({ where: { projectId: p.id } });
+    await prisma.exclusionRule.deleteMany({ where: { projectId: p.id } });
   }
 });
 
@@ -267,6 +270,21 @@ describe('MetricsService.project', () => {
     await expect(metrics.project(`${PREFIX}-nope`, RANGE, false)).rejects.toThrow(NotFoundException);
   });
 
+  it('keeps the highest day for a metric declared MAX, instead of summing the range', async () => {
+    // A position or a peak: three days at 4, 9 and 6 peaked at 9, not 19.
+    await prisma.metricDefinition.upsert({
+      where: { key: 'peak_concurrent' },
+      update: { aggregation: 'MAX' },
+      create: { key: 'peak_concurrent', label: 'Pico simultáneo', unit: 'COUNT', aggregation: 'MAX' },
+    });
+    await metric(alpha.id, '2031-05-10', 'peak_concurrent', 4);
+    await metric(alpha.id, '2031-05-11', 'peak_concurrent', 9);
+    await metric(alpha.id, '2031-05-12', 'peak_concurrent', 6);
+
+    const view = (await metrics.project(alpha.slug, RANGE, false)) as View;
+    expect(view.totals.peak_concurrent).toBe(9);
+  });
+
   it('keeps the most recent day for a metric declared LAST, instead of summing the range', async () => {
     // A snapshot like a project's running user count: summing three days of
     // "10, 12, 15 users" must never read as "37 users".
@@ -281,6 +299,56 @@ describe('MetricsService.project', () => {
 
     const view = (await metrics.project(alpha.slug, RANGE, false)) as View;
     expect(view.totals.users_total).toBe(15);
+  });
+});
+
+describe('excluded traffic', () => {
+  it('reports what the rules took out, by rule, with its share and a warning past 20 %', async () => {
+    const kept = await prisma.exclusionRule.create({ data: { projectId: alpha.id, name: 'Verificación diaria', city: 'Raleigh' } });
+    await metric(alpha.id, '2031-05-10', 'visits', 6);
+    await metric(alpha.id, '2031-05-11', 'visits', 2);
+    await metric(alpha.id, '2031-05-10', 'excluded_visits', 1);
+    await metric(alpha.id, '2031-05-11', 'excluded_visits', 3);
+    await metric(alpha.id, '2031-05-10', 'excluded_visits', 1, 'exclusion_rule', kept.id);
+    await metric(alpha.id, '2031-05-11', 'excluded_visits', 1, 'exclusion_rule', kept.id);
+    // A rule deleted after these days could no longer be recomputed.
+    await metric(alpha.id, '2031-05-11', 'excluded_visits', 2, 'exclusion_rule', '00000000-0000-4000-8000-000000000000');
+
+    const view = (await metrics.project(alpha.slug, RANGE, false)) as View;
+
+    expect(view.excluded).toEqual({
+      total: 4,
+      visitsIncludingExcluded: 12,
+      byRule: [
+        { ruleId: kept.id, name: 'Verificación diaria', visits: 2, share: 2 / 12, warning: false },
+        { ruleId: '00000000-0000-4000-8000-000000000000', name: null, visits: 2, share: 2 / 12, warning: false },
+      ],
+    });
+  });
+
+  it('warns about a rule that takes out more than a fifth of what arrived', async () => {
+    const rule = await prisma.exclusionRule.create({ data: { projectId: alpha.id, name: 'Ancha', device: 'desktop' } });
+    await metric(alpha.id, '2031-05-10', 'visits', 3);
+    await metric(alpha.id, '2031-05-10', 'excluded_visits', 1);
+    await metric(alpha.id, '2031-05-10', 'excluded_visits', 1, 'exclusion_rule', rule.id);
+
+    const view = (await metrics.project(alpha.slug, RANGE, false)) as View;
+    expect(view.excluded.byRule[0]).toMatchObject({ share: 0.25, warning: true });
+  });
+
+  it('is null when nothing was excluded, and never counts as a figure of the site', async () => {
+    await metric(alpha.id, '2031-05-10', 'visits', 5);
+    expect(((await metrics.project(alpha.slug, RANGE, false)) as View).excluded).toBeNull();
+
+    await metric(alpha.id, '2031-05-11', 'excluded_visits', 2);
+    const view = (await metrics.project(alpha.slug, RANGE, false)) as View;
+    expect(view.totals).not.toHaveProperty('excluded_visits');
+    expect(view.series.every((day: View) => !('excluded_visits' in day.metrics))).toBe(true);
+
+    const overview = (await metrics.overview(RANGE, false)) as View;
+    expect(overview.totals).not.toHaveProperty('excluded_visits');
+    expect(overview.projects.find((p: View) => p.slug === alpha.slug).metrics).not.toHaveProperty('excluded_visits');
+    await expect(metrics.compareProjects([alpha.slug], 'excluded_visits', RANGE)).rejects.toThrow(/Métrica desconocida/);
   });
 });
 
@@ -363,3 +431,65 @@ describe('dates used by these tests', () => {
     expect(addDays(RANGE.from, -3)).toBe('2031-05-07');
   });
 });
+
+describe('RealtimeService with exclusion rules', () => {
+  const RALEIGH = { country: 'US', city: 'Raleigh', device: 'desktop' };
+
+  async function event(projectId: string, sessionId: string, minutesAgo: number, extra: Record<string, unknown> = {}) {
+    await prisma.siteEvent.create({
+      data: {
+        projectId,
+        type: SiteEventType.PAGE_VIEW,
+        sessionId,
+        path: '/privacy',
+        occurredAt: new Date(Date.now() - minutesAgo * 60_000),
+        ...extra,
+      },
+    });
+  }
+
+  it('hides the visits a rule takes out, from the count and from the latest events', async () => {
+    await prisma.exclusionRule.create({
+      data: { projectId: alpha.id, name: 'Verificación diaria', city: 'Raleigh', paths: ['/privacy'], onlyPaths: true },
+    });
+    await event(alpha.id, 'session-rt-bot', 1, RALEIGH);
+    // Someone in Raleigh who went on to the home page is a person.
+    await event(alpha.id, 'session-rt-reader', 3, RALEIGH);
+    await event(alpha.id, 'session-rt-reader', 2, { ...RALEIGH, path: '/' });
+    await event(alpha.id, 'session-rt-bo', 1, { country: 'BO', city: 'La Paz', path: '/' });
+    // Days ago: a quiet site's latest events are old, and still judged.
+    await event(alpha.id, 'session-rt-old-bot', 60 * 24 * 3, RALEIGH);
+    await event(beta.id, 'session-rt-beta', 1, RALEIGH);
+
+    const one = await realtime.snapshot(alpha.slug);
+    expect(one.activeVisitors).toBe(2);
+    expect(one.recent.map((e) => e.path)).toEqual(['/', '/', '/privacy']);
+    expect(one.lastEventAt).toEqual(one.recent[0].at);
+
+    // Another site's visits aren't judged by this site's rules.
+    const group = await realtime.snapshot();
+    expect(group.byProject).toEqual(
+      expect.arrayContaining([
+        { slug: alpha.slug, name: 'Read alpha', activeVisitors: 2 },
+        { slug: beta.slug, name: 'Read beta', activeVisitors: 1 },
+      ]),
+    );
+  });
+
+  it('ignores a paused rule', async () => {
+    await prisma.exclusionRule.create({ data: { projectId: alpha.id, name: 'Pausada', city: 'Raleigh', active: false } });
+    await event(alpha.id, 'session-rt-bot', 1, RALEIGH);
+    expect((await realtime.snapshot(alpha.slug)).activeVisitors).toBe(1);
+  });
+
+  it('keeps the list full when hidden visits are among the latest', async () => {
+    await prisma.exclusionRule.create({ data: { projectId: alpha.id, name: 'Raleigh', city: 'Raleigh' } });
+    for (let i = 0; i < 10; i++) await event(alpha.id, `session-rt-bot-${i}`, 0.5 + i / 100, RALEIGH);
+    for (let i = 0; i < RECENT_EVENTS; i++) await event(alpha.id, `session-rt-person-${i}`, 1 + i / 100, { path: '/' });
+
+    const recent = (await realtime.snapshot(alpha.slug)).recent;
+    expect(recent).toHaveLength(RECENT_EVENTS);
+    expect(recent.every((e) => e.path === '/')).toBe(true);
+  });
+});
+

@@ -14,8 +14,9 @@ export default defineConfig({
       provider: 'v8',
       include: ['src/**/*.ts', 'src/**/*.tsx'],
       exclude: ['src/**/*.test.*', 'src/**/*.d.ts'],
-      // The tracker runs on five sites: nothing in it ships untested.
-      thresholds: { lines: 95, statements: 95, functions: 95, branches: 90 },
+      // The tracker runs on six sites: nothing in it ships untested. The
+      // floor is only ever raised, to what the suite reaches.
+      thresholds: { lines: 99, statements: 99, functions: 100, branches: 98 },
     },
   },
 });
