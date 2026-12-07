@@ -48,6 +48,8 @@ model HubUser {
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")
 
+  exclusionRules ExclusionRule[]
+
   @@map("hub_user")
 }
 
@@ -88,11 +90,12 @@ model Project {
   createdAt    DateTime    @default(now()) @map("created_at")
   updatedAt    DateTime    @updatedAt @map("updated_at")
 
-  metrics  MetricDaily[]
-  runs     IngestionRun[]
-  events   SiteEvent[]
-  visitors VisitorDaily[]
-  goals    ConversionGoal[]
+  metrics        MetricDaily[]
+  runs           IngestionRun[]
+  events         SiteEvent[]
+  visitors       VisitorDaily[]
+  goals          ConversionGoal[]
+  exclusionRules ExclusionRule[]
 
   @@index([active, sortOrder])
   @@map("project")
@@ -240,7 +243,7 @@ model SiteEvent {
   path String @db.VarChar(512)
 
   /// Only on SITE_CLICK: slug of the group project the click goes to.
-  target String? @db.VarChar(64)
+  target   String? @db.VarChar(64)
   /// Only on SITE_CLICK: web · android · ios.
   linkType String? @map("link_type") @db.VarChar(16)
 
@@ -251,7 +254,7 @@ model SiteEvent {
 
   /// Two-letter ISO country. Set by the site's server from its hosting's
   /// header: the IP never leaves the site.
-  country String? @db.VarChar(2)
+  country     String? @db.VarChar(2)
   /// Only on the first page view of a load: the DOMAIN the visit came from,
   /// never the full URL, which may carry data about the visitor.
   referrer    String? @db.VarChar(255)
@@ -297,11 +300,11 @@ model SiteEvent {
   language String? @db.VarChar(8)
   screen   String? @db.VarChar(16)
 
+  @@unique([projectId, eventId])
   // The rollup query: one project, a window of days.
   @@index([projectId, occurredAt])
   // Real time across the whole group: the last few minutes of every project.
   @@index([occurredAt])
-  @@unique([projectId, eventId])
   @@map("site_event")
 }
 
@@ -404,4 +407,48 @@ model IngestionRun {
   @@index([projectId, receivedAt(sort: Desc)])
   @@index([status, receivedAt(sort: Desc)])
   @@map("ingestion_run")
+}
+
+/// Visits a project doesn't count: a store's daily check of the privacy page,
+/// an uptime probe in a data center, whatever comes back every day dressed as
+/// an ordinary browser.
+///
+/// It's configuration, like a conversion goal, and it never deletes anything:
+/// the rollup evaluates it over the raw events each time it runs, so a rule
+/// reaches back as far as the raw events do (90 days) and switching it off
+/// brings those visits back. A visit is excluded when it matches EVERY
+/// non-empty criterion, judged on its first event of the day — the same one
+/// `visitStarts` counts it by — and on the pages it viewed that day.
+model ExclusionRule {
+  id        String  @id @default(uuid())
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String  @map("project_id")
+
+  /// Written by the admin: "Daily privacy policy check". Shown with the count.
+  name String @db.VarChar(80)
+
+  /// Same values `site_event` stores: ISO-2 country, hosting region code,
+  /// city as the hosting names it, coarse device/browser/OS families.
+  country String? @db.VarChar(2)
+  region  String? @db.VarChar(8)
+  city    String? @db.VarChar(100)
+  device  String? @db.VarChar(16)
+  browser String? @db.VarChar(32)
+  os      String? @db.VarChar(32)
+
+  /// Normalized paths, compared exactly.
+  paths     String[] @default([]) @db.VarChar(512)
+  /// The visit may have viewed nothing outside `paths`: a person who reads the
+  /// policy and moves on to the home page still counts.
+  onlyPaths Boolean  @default(false) @map("only_paths")
+
+  active Boolean @default(true)
+
+  createdBy   HubUser? @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdById String?  @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([projectId, active])
+  @@map("exclusion_rule")
 }

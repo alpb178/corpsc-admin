@@ -73,6 +73,9 @@ const METRICS: MetricSeed[] = [
   // Additive, unlike unique visitors: someone is new only once, on one day.
   // Unique visitors are counted at read time from `visitor_daily`.
   { key: 'new_visitors',  label: 'Visitantes nuevos', labelEn: 'New visitors', unit: MetricUnit.COUNT, sortOrder: 15 },
+  // Visits an exclusion rule took out. Additive like visits, but NOT a visit:
+  // it's the receipt of what was left out, never a KPI (INTERNAL_METRIC_KEYS).
+  { key: 'excluded_visits', label: 'Visitas excluidas', labelEn: 'Excluded visits', unit: MetricUnit.COUNT, sortOrder: 16 },
   { key: 'page_views',    label: 'Páginas vistas',   labelEn: 'Page views',  unit: MetricUnit.COUNT, sortOrder: 20 },
   { key: 'sessions',      label: 'Sesiones',         labelEn: 'Sessions',    unit: MetricUnit.COUNT, sortOrder: 30 },
 

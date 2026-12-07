@@ -90,7 +90,8 @@ de salida puede exponer `credential.ciphertext`.
   puede deshacer. Se conserva 90 días: lo justo para recalcular, no como
   archivo.
 - **La consolidación es dueña de `visits`, `page_views`, `site_clicks`,
-  `clicks`, `custom_events`, `conversions` y `new_visitors`** y de nada más. Por eso `FactWriterService` acepta `ownedMetricKeys`: sin acotar el
+  `clicks`, `custom_events`, `conversions`, `new_visitors` y
+  `excluded_visits`** y de nada más. Por eso `FactWriterService` acepta `ownedMetricKeys`: sin acotar el
   borrado de huérfanos, rehacer las visitas se llevaría por delante los pedidos
   del mismo día.
 - **La consolidación es en vivo, no solo de noche.** Cada envío a
@@ -166,7 +167,8 @@ de salida puede exponer `credential.ciphertext`.
 ## El panel (`web/`)
 
 - **Las rutas del panel están en inglés** (`/compare`, `/submissions`,
-  `/projects/[slug]`, `/settings/projects`, `/settings/users`) y los
+  `/projects/[slug]`, `/settings/projects`, `/settings/projects/[slug]/exclusions`,
+  `/settings/users`) y los
   parámetros también (`?range=`, `?sites=`). Las antiguas en español
   (`/comparar`, `/envios`, `/proyectos/…`, `/ajustes/…`) redirigen con un 308
   desde `redirects()` en `next.config.ts`, que corre antes que `proxy.ts`; y
@@ -273,6 +275,43 @@ de salida puede exponer `credential.ciphertext`.
 - **Una moneda en blanco no borra la que hubiera.** La API solo acepta un ISO
   4217 de tres letras y no hay forma de dejarla en nulo; hay sitios que no
   facturan y nunca la tuvieron.
+
+## Visitas excluidas: lo que un sitio no cuenta
+
+Nació de una visita diaria «Raleigh · Escritorio» que solo abría `/privacy` de
+Line Hot: la comprobación automática de que la política sigue publicada.
+
+- **Dos capas.** El tracker no envía nada si el navegador declara
+  `navigator.webdriver` (`tracker/src/automation.ts`): WebDriver obliga a
+  declararlo aunque el agente de usuario se disfrace de Chrome normal. Lo que
+  se escapa de ahí lo cortan las **reglas de exclusión** del hub
+  (`api/src/exclusion-rules`, solo ADMIN).
+- **Una regla no borra nada.** Se evalúa al consolidar, sobre los eventos
+  crudos, cada vez. Por eso llega hacia atrás hasta donde llegan los eventos
+  (90 días) y desactivarla devuelve las visitas. Borrar los eventos (como hace
+  Registros) sería irreversible y habría que repetirlo cada día.
+- **Se juzga la visita del día, no el evento**: lugar, dispositivo, navegador y
+  sistema de su primer evento del día —los mismos de `visitStarts`— y el
+  conjunto de páginas que vio. Una regla se cumple si se cumplen **todos** sus
+  rasgos. Con `onlyPaths`, la visita no puede haber visto nada más: quien lee
+  la política y sigue navegando cuenta. Un solo comparador
+  (`ingestion/exclusion/match.ts`) lo usan la consolidación, la vista previa y
+  En vivo, para que lo que la vista previa promete sea lo que se quita.
+- **Un día cuyas visitas se excluyen todas se reescribe a cero**, no se salta.
+  Los días que se reescriben salen de las visitas *antes* de excluir; si
+  salieran de los totales ya filtrados, el día se quedaría con sus filas
+  viejas, la visita excluida incluida, para siempre.
+- **`excluded_visits` es el recibo, no una cifra del sitio.** Aditiva, por día
+  y por regla (dimensión `exclusion_rule`, el id). La lectura la deja fuera de
+  KPI, series, comparador y catálogo (`INTERNAL_METRIC_KEYS`) y la devuelve
+  aparte (`excluded`); el % y el aviso del 20 % se calculan al leer.
+- **Cambiar una regla recalcula 90 días dentro de la petición**, como
+  Registros. `EventRollupService` encadena las ventanas de un mismo proyecto
+  (`withProjectLock`): sin eso, la consolidación en vivo y la de 90 días se
+  pisaban, y ganaba la que terminaba la última con datos leídos antes. En
+  memoria, como `scheduleLive`.
+- **Solo proyectos que envían eventos.** Uno que empuja agregados no manda
+  visitas que juzgar: la API responde 409 y el panel lo explica.
 
 ## Registros: borrar lo que el hub guarda
 

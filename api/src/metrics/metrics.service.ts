@@ -5,8 +5,26 @@ import { FreshnessService } from '../ingestion/freshness.service';
 import { compare, isImprovement, withDerived, type Delta, type MetricMeta, type MetricTotals } from './derived';
 import { addDays, daysBetween, isIsoDate, toUtcDate, type IsoDate } from '../ingestion/common/dates';
 import { OTHER, TOTAL_DIMENSION } from '../ingestion/common/metric-row';
-import { UNKNOWN } from '../ingestion/event-rollup.service';
+import { EXCLUSION_RULE_DIMENSION, UNKNOWN } from '../ingestion/event-rollup.service';
 import { VisitorsService } from './visitors.service';
+
+/**
+ * Metrics written to `metric_daily` that are not figures of the site: the
+ * receipt of what exclusion rules took out. They're read on their own
+ * (`excluded`) and never show up as a KPI, a series or a comparison —an
+ * "Excluded visits" tile next to "Visits" would read as traffic—.
+ */
+export const INTERNAL_METRIC_KEYS = ['excluded_visits'];
+
+/** Past this share of a site's incoming visits, a rule is worth a second look. */
+export const EXCLUSION_WARNING_SHARE = 0.2;
+
+export interface ExcludedTraffic {
+  total: number;
+  /** Visits plus excluded ones: what arrived before the rules. */
+  visitsIncludingExcluded: number;
+  byRule: Array<{ ruleId: string; name: string | null; visits: number; share: number; warning: boolean }>;
+}
 
 export interface Range {
   from: IsoDate;
@@ -160,6 +178,7 @@ export class MetricsService {
     ]);
 
     const current = withDerived(totals, definitions);
+    const excluded = await this.excluded(range, project.id, current.visits ?? 0);
 
     const result: Record<string, unknown> = {
       project: {
@@ -174,6 +193,7 @@ export class MetricsService {
       },
       range,
       totals: current,
+      excluded,
       series,
       visitors,
       breakdowns: {
@@ -197,6 +217,58 @@ export class MetricsService {
     return result;
   }
 
+  /**
+   * What the exclusion rules took out of a site in the range, by rule. Null
+   * when nothing was: the panel shows nothing rather than "0 excluded".
+   * The share is computed here, at read time, and never stored.
+   */
+  private async excluded(range: Range, projectId: string, visits: number): Promise<ExcludedTraffic | null> {
+    const rows = await this.prisma.metricDaily.groupBy({
+      by: ['dimension', 'dimValue'],
+      where: {
+        projectId,
+        metricKey: 'excluded_visits',
+        dimension: { in: [TOTAL_DIMENSION, EXCLUSION_RULE_DIMENSION] },
+        date: { gte: toUtcDate(range.from), lte: toUtcDate(range.to) },
+      },
+      _sum: { value: true },
+    });
+
+    const total = num(rows.find((r) => r.dimension === TOTAL_DIMENSION)?._sum.value ?? null);
+    if (total === 0) return null;
+
+    const perRule = rows.filter((r) => r.dimension === EXCLUSION_RULE_DIMENSION);
+    // A deleted rule leaves its id on the days it can no longer recompute.
+    const names = new Map(
+      (
+        await this.prisma.exclusionRule.findMany({
+          where: { id: { in: perRule.map((r) => r.dimValue) } },
+          select: { id: true, name: true },
+        })
+      ).map((rule) => [rule.id, rule.name]),
+    );
+
+    const incoming = visits + total;
+    return {
+      total,
+      visitsIncludingExcluded: incoming,
+      byRule: perRule
+        .map((r) => {
+          const excludedVisits = num(r._sum.value);
+          const share = excludedVisits / incoming;
+          return {
+            ruleId: r.dimValue,
+            name: names.get(r.dimValue) ?? null,
+            visits: excludedVisits,
+            share,
+            warning: share > EXCLUSION_WARNING_SHARE,
+          };
+        })
+        // Most first; on a tie, a rule that still exists before a deleted one.
+        .sort((a, b) => b.visits - a.visits || Number(a.name === null) - Number(b.name === null)),
+    };
+  }
+
   // ─────────────────────────── Visitors ───────────────────────────
 
   async visitors(range: Range, slug?: string) {
@@ -215,7 +287,9 @@ export class MetricsService {
     if (slugs.length === 0) throw new BadRequestException('Indica al menos un sitio');
     if (slugs.length > 14) throw new BadRequestException('Como mucho 14 sitios');
 
-    const definition = await this.prisma.metricDefinition.findUnique({ where: { key: metricKey } });
+    const definition = INTERNAL_METRIC_KEYS.includes(metricKey)
+      ? null
+      : await this.prisma.metricDefinition.findUnique({ where: { key: metricKey } });
     if (!definition) throw new BadRequestException(`Métrica desconocida: "${metricKey}"`);
     if (definition.derivedFrom) {
       throw new BadRequestException(
@@ -272,6 +346,7 @@ export class MetricsService {
       by: ['metricKey', 'date'],
       where: {
         ...(projectId ? { projectId } : {}),
+        metricKey: { notIn: INTERNAL_METRIC_KEYS },
         dimension: TOTAL_DIMENSION,
         date: { gte: toUtcDate(range.from), lte: toUtcDate(range.to) },
       },
@@ -298,6 +373,7 @@ export class MetricsService {
     const rows = await this.prisma.metricDaily.groupBy({
       by: ['projectId', 'metricKey', 'date'],
       where: {
+        metricKey: { notIn: INTERNAL_METRIC_KEYS },
         dimension: TOTAL_DIMENSION,
         date: { gte: toUtcDate(range.from), lte: toUtcDate(range.to) },
       },
@@ -326,6 +402,7 @@ export class MetricsService {
       by: ['date', 'metricKey'],
       where: {
         ...(projectId ? { projectId } : {}),
+        metricKey: { notIn: INTERNAL_METRIC_KEYS },
         dimension: TOTAL_DIMENSION,
         date: { gte: toUtcDate(range.from), lte: toUtcDate(range.to) },
       },
