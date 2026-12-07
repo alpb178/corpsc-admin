@@ -8,6 +8,7 @@ se prueba; cada sitio recibe una copia con `pnpm sync` que no se edita a mano.
 | `HubAnalytics.tsx` | Page view por ruta y clics en todo el documento | navegador |
 | `client.ts` | Cola: agrupa, envía cada 5 s o al ocultar la página (`sendBeacon`), un reintento; `track()` para eventos propios | navegador |
 | `handler.ts` | La ruta `/api/hub-track` del sitio: cookies de visita y visitante, país/región/ciudad de Vercel, dispositivo/navegador/SO, límite por IP, reenvío al hub con la clave | servidor del sitio |
+| `automation.ts` | Reconoce el navegador automatizado (`navigator.webdriver`): no se envía nada | navegador |
 | `contract.ts`, `path.ts`, `user-agent.ts`, `visit-origin.ts`, `click-target.ts`, `group-sites.ts` | Piezas compartidas | los dos |
 
 Contrato con el hub: [`docs/envio-de-metricas/eventos.md`](../docs/envio-de-metricas/eventos.md) (v2).
@@ -72,6 +73,11 @@ Entorno del sitio: `HUB_URL` y `HUB_API_KEY`, **nunca** `NEXT_PUBLIC_`.
   descarta la copia si el primero sí llegó.
 - **Sin datos de más.** Ni IP ni agente de usuario salen del sitio; del origen,
   solo el dominio; en zonas privadas, solo etiquetas escritas por el equipo.
+- **Solo personas.** Los robots que se anuncian se descartan en la ruta del
+  sitio, por su agente de usuario. Un navegador controlado por un programa
+  (Selenium, Puppeteer, Playwright) puede disfrazar su agente, pero WebDriver
+  le obliga a declarar `navigator.webdriver`: con esa marca la página no envía
+  nada (`automation.ts`). El que la oculta se excluye con una regla en el hub.
 - **Solo la propia página.** Una petición de otro origen, o sin decir de dónde
   viene, se descarta. No frena a quien falsifique cabeceras con curl —para eso
   está el límite por IP en el sitio y por clave en el hub—, pero sí a cualquier

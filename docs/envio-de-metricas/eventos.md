@@ -162,6 +162,10 @@ incrementado sobre la marcha no permitiría.
   visitas: puede ser que nadie haya entrado o que los beacons estén rotos.
   Escribir ceros haría indistinguibles las dos cosas, así que el proyecto
   aparece como callado en **Envíos**, que es exactamente lo que pasa.
+- **Un navegador automatizado no envía nada.** Con `navigator.webdriver`
+  activo —Selenium, Puppeteer, Playwright, aunque se presenten con un agente
+  de usuario normal— el tracker no encola ni un evento. Los robots que se
+  anuncian por su agente ya se descartaban en la ruta del sitio.
 - **La clave no puede viajar al navegador.** El sitio manda los beacons a una
   ruta suya, en su propio servidor, y es esa ruta la que llama al hub con la
   clave. Ponerla en el cliente sería publicarla.

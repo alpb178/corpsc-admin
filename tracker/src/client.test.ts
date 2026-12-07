@@ -172,3 +172,37 @@ describe('track', () => {
     expect(getTracker()).toBe(getTracker());
   });
 });
+
+describe('an automated browser', () => {
+  beforeEach(() => {
+    Object.defineProperty(navigator, 'webdriver', { value: true, configurable: true });
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'webdriver');
+  });
+
+  it('queues nothing and sends nothing, not even a landing page view', async () => {
+    const tracker = new Tracker();
+    tracker.enqueue({ type: 'page_view', path: '/privacy' }, { immediate: true });
+    tracker.enqueue({ type: 'click', path: '/privacy', section: 'main', label: 'A' });
+    tracker.flush({ beacon: true });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(beaconMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses custom events', async () => {
+    expect(track('contact_submit')).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends again once the flag is gone', async () => {
+    Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
+    expect(track('contact_submit')).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

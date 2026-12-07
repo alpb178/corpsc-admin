@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from 'react';
 import { usePathname } from 'next/navigation';
+import { isAutomatedBrowser } from './automation';
 import { getTracker } from './client';
 import { screenBucket } from './contract';
 import { describeClick, isPrivatePath } from './click-target';
@@ -54,7 +55,7 @@ export function HubAnalytics({
   const landed = useRef(false);
 
   useEffect(() => {
-    if (!pathname || lastPath.current === pathname) return;
+    if (!pathname || lastPath.current === pathname || isAutomatedBrowser()) return;
     lastPath.current = pathname;
 
     const { locales, pathPatterns, endpoint } = JSON.parse(config) as Config;
@@ -76,6 +77,9 @@ export function HubAnalytics({
   }, [pathname, config]);
 
   useEffect(() => {
+    // No listener at all for an automated browser: nothing it does is sent.
+    if (isAutomatedBrowser()) return;
+
     function onClick(event: MouseEvent) {
       const { privateSegments, groupSites, storeLinks } = JSON.parse(config) as Config;
       const tracker = getTracker();
