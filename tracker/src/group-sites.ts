@@ -13,6 +13,9 @@ export const GROUP_SITES: Readonly<Record<string, string>> = {
   'corpsc.com': 'corpsc',
   'take.corpsc.com': 'take',
   'invoices.corpsc.com': 'invoices',
+  // CorpSC Wallet (formerly Invoices) moved here; the old host 308-redirects
+  // to it but stays mapped, so clicks on old links keep their slug.
+  'wallet.corpsc.com': 'invoices',
   'irisnatural.corpsc.com': 'iris-natural',
   'tu-chamba.corpsc.com': 'tu-chamba',
 };

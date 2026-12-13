@@ -37,7 +37,9 @@ const PROJECTS: ProjectSeed[] = [
 
   // CORPSC's own products
   { slug: 'take',         name: 'Take',         domain: 'take.corpsc.com',       kind: ProjectKind.OWN },
-  { slug: 'invoices',     name: 'Invoices',     domain: 'invoices.corpsc.com',   kind: ProjectKind.OWN },
+  // CorpSC Wallet: invoices + personal wallet (invoice-gen, spec 021). The slug
+  // stays `invoices` so its history and API key carry over.
+  { slug: 'invoices',     name: 'CorpSC Wallet', domain: 'wallet.corpsc.com',    kind: ProjectKind.OWN },
   { slug: 'iris-natural', name: 'Iris Natural', domain: 'irisnatural.corpsc.com', kind: ProjectKind.OWN },
   { slug: 'tu-chamba',    name: 'Tu Chamba',    domain: 'tu-chamba.corpsc.com',  kind: ProjectKind.OWN },
   { slug: 'line-hot',     name: 'Line Hot',     domain: 'linehot.corpsc.com',    kind: ProjectKind.OWN },
