@@ -28,6 +28,11 @@ describe('resolveTarget', () => {
     expect(resolveTarget('https://apps.apple.com/app/other/id2', OWN, undefined, store)).toBeNull();
   });
 
+  it('maps both CorpSC Wallet hosts to the invoices slug', () => {
+    expect(resolveTarget('https://wallet.corpsc.com/es', OWN)).toEqual({ slug: 'invoices', linkType: 'web' });
+    expect(resolveTarget('https://invoices.corpsc.com/es', OWN)).toEqual({ slug: 'invoices', linkType: 'web' });
+  });
+
   it('takes the registry the site passes', () => {
     expect(resolveTarget('https://dandomuela.com', OWN, { 'dandomuela.com': 'dandomuela' })).toEqual({ slug: 'dandomuela', linkType: 'web' });
   });

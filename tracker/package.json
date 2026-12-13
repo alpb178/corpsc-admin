@@ -1,6 +1,6 @@
 {
   "name": "@corpsc/hub-tracker",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "The hub's tracker, one source for the five sites: browser client, React component and server route handler",
   "type": "module",
